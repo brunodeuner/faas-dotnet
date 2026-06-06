@@ -1,0 +1,160 @@
+services:
+  api:
+    build: .
+    expose:
+      - "8080"
+    environment:
+      - Redis__ConnectionString=redis:6379
+      # JWT auth e rate limit são feitos no LB (infra/nginx/api-lb.conf).
+      # App confia no header X-Tenant-Id setado pelo nginx após verify.
+      # OpenTelemetry traces → Tempo (OTLP gRPC porta 4317).
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+      # Sampling: 0.10 simula PRD; 1.0 pra dev/debug.
+      - OTEL_TRACES_SAMPLER_ARG=0.10
+      # GC: parametrizado via env GC_CONSERVE pra ajuste fino.
+      # 0 = default (prioriza throughput, segura memória)
+      # 9 = mais agressivo decommit (pausas longas — testei e degradou 27%)
+      # 3-7 = meio termo (testar empiricamente)
+      - DOTNET_GCConserveMemory=${GC_CONSERVE:-3}
+    depends_on:
+      redis:
+        condition: service_healthy
+      tempo:
+        condition: service_started
+    restart: unless-stopped
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          cpus:   "1.0"
+          memory: 128M
+
+  api-lb:
+    build: ./infra/nginx
+    ports:
+      - "8080:8080"
+    environment:
+      # HS256 — secret compartilhado entre emissor e LB. Em PRD vem do mesmo
+      # Secret do k8s; aqui usa fallback dev (NUNCA usar em PRD).
+      - JWT_SECRET=${JWT_SECRET:-dev-secret-trocar-em-prd-nao-usar-essa-string-de-32-bytes-no-prd}
+      - JWT_ISSUER=${JWT_ISSUER:-faas}
+      - JWT_AUDIENCE=${JWT_AUDIENCE:-faas-api}
+    depends_on:
+      - api
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          # 1 CPU + worker_processes auto. Em cgroup v2 lê 1 worker; senão
+          # nginx vê host cores e cria múltiplos workers (todos throttled pro
+          # mesmo 1 core — sem ganho de perf, só de memória).
+          # 96 MiB: medido sob carga com upstream estático + keepalive.
+          cpus:   "1.0"
+          memory: 96M
+
+  redis:
+    image: redis:7-alpine
+    # AOF habilitado pra durabilidade: até 1s de writes perdidos em crash
+    # (appendfsync everysec). Sem isso, restart = state perdido.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout:  3s
+      retries:  5
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=7d"
+    restart: unless-stopped
+
+  # cAdvisor — métricas reais de cgroup (container_memory_working_set_bytes
+  # bate com o que o k8s/Docker usa pra decisão de OOM kill). Em PRD/k8s
+  # usar DaemonSet oficial.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    privileged: true
+    ports:
+      - "8082:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:latest
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./infra/tempo/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    ports:
+      - "3200:3200"   # tempo HTTP API (Grafana datasource)
+      - "4317:4317"   # OTLP gRPC (app exporta aqui)
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  # Bench k6 — apenas em demanda via profile.
+  # Uso: docker compose --profile bench run --rm k6
+  k6:
+    image: grafana/k6:latest
+    volumes:
+      - ./infra/k6:/scripts
+    command: run /scripts/bench.js
+    depends_on:
+      - api-lb
+    profiles:
+      - bench
+
+  k6-under:
+    image: grafana/k6:latest
+    volumes:
+      - ./infra/k6:/scripts
+    command: run /scripts/bench_under_limit.js
+    depends_on:
+      - api-lb
+    profiles:
+      - bench-under
+
+volumes:
+  grafana-data:
+  redis-data:
+  tempo-data:

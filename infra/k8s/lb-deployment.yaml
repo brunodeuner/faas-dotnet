@@ -1,0 +1,141 @@
+# nginx LB customizado — valida JWT (HMAC-SHA256 via njs), rate limit por
+# tenant + per-IP, e proxy pro Service interno `faas-api`.
+# Build da imagem: ver infra/nginx/Dockerfile.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: faas-api-lb
+  namespace: faas
+  labels:
+    app: faas-api-lb
+spec:
+  replicas: 2          # HA — 2+ pra suportar rolling update sem downtime
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge:       1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: faas-api-lb
+  template:
+    metadata:
+      labels:
+        app: faas-api-lb
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot:   true
+        runAsUser:      101    # nginx user na imagem oficial
+        runAsGroup:     101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name:  lb
+        # IMAGEM VERSIONADA — substituir TAG por SHA do commit no deploy.
+        image: ghcr.io/REPLACE_ME/faas-api-lb:REPLACE_ME_VERSION
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        env:
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: faas-jwt
+              key:  secret
+        - name: JWT_ISSUER
+          value: "faas"
+        - name: JWT_AUDIENCE
+          value: "faas-api"
+        resources:
+          # 1 CPU + worker_processes auto: em cgroup v2 (k8s recente) nginx
+          # vê 1 worker. Memória medida sob carga (~44 MiB no compose com
+          # 4 workers) — em k8s com 1 worker é menor ainda. 64 Mi com folga.
+          # Escala via réplicas (HPA).
+          requests: { cpu: "500m", memory: "48Mi" }
+          limits:   { cpu: "1",    memory: "96Mi" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem:   true
+          capabilities:             { drop: ["ALL"] }
+        # nginx precisa de tmpfs pra cache/logs runtime (readOnlyRootFilesystem).
+        volumeMounts:
+        - name: nginx-cache
+          mountPath: /var/cache/nginx
+        - name: nginx-run
+          mountPath: /var/run
+        readinessProbe:
+          tcpSocket: { port: http }
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket: { port: http }
+          periodSeconds: 10
+
+      # Sidecar: nginx-prometheus-exporter. Conecta no /nginx_status (porta
+      # 8081 bind em localhost dentro do pod) e expõe métricas Prometheus
+      # em :9113. Métricas: active connections, accepted/handled/total requests,
+      # reading/writing/waiting. Não diferencia per-tenant (limitação do
+      # stub_status), mas dá visibilidade de saturação do LB.
+      - name:  nginx-exporter
+        image: nginx/nginx-prometheus-exporter:1.4
+        args:
+        - "--nginx.scrape-uri=http://127.0.0.1:8081/nginx_status"
+        ports:
+        - name: metrics
+          containerPort: 9113
+        resources:
+          requests: { cpu: "10m",  memory: "16Mi" }
+          limits:   { cpu: "100m", memory: "64Mi" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem:   true
+          runAsNonRoot:             true
+          runAsUser:                65534
+          capabilities:             { drop: ["ALL"] }
+
+      volumes:
+      - name: nginx-cache
+        emptyDir: { medium: Memory, sizeLimit: 32Mi }
+      - name: nginx-run
+        emptyDir: { medium: Memory, sizeLimit: 4Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: faas-api-lb
+  namespace: faas
+  labels:
+    app: faas-api-lb
+spec:
+  # ClusterIP — exposição externa fica a cargo do Ingress controller do cluster
+  # (ou troque pra LoadBalancer/NodePort se for cluster sem Ingress).
+  type: ClusterIP
+  selector:
+    app: faas-api-lb
+  ports:
+  - name:       http
+    port:       8080
+    targetPort: http
+    protocol:   TCP
+  - name:       metrics
+    port:       9113
+    targetPort: metrics
+    protocol:   TCP
+
+---
+# ServiceMonitor pra kube-prometheus-stack scrape do LB.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: faas-api-lb
+  namespace: faas
+  labels:
+    app: faas-api-lb
+spec:
+  selector:
+    matchLabels:
+      app: faas-api-lb
+  endpoints:
+  - port:     metrics
+    path:     /metrics
+    interval: 15s

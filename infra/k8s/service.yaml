@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: faas-api
+  namespace: faas
+  labels:
+    app: faas-api
+spec:
+  type: ClusterIP
+  selector:
+    app: faas-api
+  ports:
+  - name:       http
+    port:       8080
+    targetPort: http
+    protocol:   TCP

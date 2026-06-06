@@ -1,0 +1,192 @@
+# NetworkPolicies — garantem que o app só recebe tráfego do LB.
+# Sem isso, qualquer pod no namespace (ou cluster, dependendo do CNI) poderia
+# bater direto no api e bypassar validação JWT.
+#
+# Requer um CNI que suporta NetworkPolicy (Calico, Cilium, weave, etc).
+# AWS EKS com VPC CNI: precisa do addon `aws-network-policy-agent`.
+
+# 1) API: só aceita ingress do LB. Egress pro Redis liberado.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: faas-api-allow-from-lb
+  namespace: faas
+spec:
+  podSelector:
+    matchLabels:
+      app: faas-api
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Tráfego do LB pro app (porta 8080)
+  - from:
+    - podSelector:
+        matchLabels:
+          app: faas-api-lb
+    ports:
+    - protocol: TCP
+      port:     8080
+  # Prometheus scrape — vem do namespace do prometheus operator (ajustar se diferente)
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    ports:
+    - protocol: TCP
+      port:     8080
+  egress:
+  # DNS — sempre liberado
+  - to:
+    - namespaceSelector: {}
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port:     53
+    - protocol: TCP
+      port:     53
+  # Redis (port 6379) — pra reads/writes diretas no primary
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis
+    ports:
+    - protocol: TCP
+      port:     6379
+  # Redis Sentinel (port 26379) — pra discovery do primary
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis-sentinel
+    ports:
+    - protocol: TCP
+      port:     26379
+  # Sandbox HTTP client (fetch do usuário) — em produção restringir ao mínimo
+  # necessário. Pode ser perigoso (SSRF). Considerar egress só pra IPs allow-listed.
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 10.0.0.0/8        # bloqueia acesso interno do cluster
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 169.254.0.0/16    # bloqueia metadata endpoints (cloud)
+    ports:
+    - protocol: TCP
+      port:     443
+    - protocol: TCP
+      port:     80
+---
+# 2) LB: aceita ingress de qualquer origem (Ingress externo), egress só pro API
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: faas-api-lb-egress
+  namespace: faas
+spec:
+  podSelector:
+    matchLabels:
+      app: faas-api-lb
+  policyTypes:
+  - Egress
+  egress:
+  # DNS
+  - to:
+    - namespaceSelector: {}
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port:     53
+  # API backend
+  - to:
+    - podSelector:
+        matchLabels:
+          app: faas-api
+    ports:
+    - protocol: TCP
+      port:     8080
+---
+# 3) Redis: aceita ingress do app, dos próprios redis (replicaof), e dos sentinels
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: faas-redis-allow-from-api
+  namespace: faas
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: faas-api
+    - podSelector:
+        matchLabels:
+          app: redis           # replicaof entre redis-0/1/2
+    - podSelector:
+        matchLabels:
+          app: redis-sentinel  # PING + INFO replication
+    ports:
+    - protocol: TCP
+      port:     6379
+
+---
+# 4) Sentinel: aceita ingress do app (discovery) e dos próprios sentinels (gossip)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: faas-redis-sentinel-policy
+  namespace: faas
+spec:
+  podSelector:
+    matchLabels:
+      app: redis-sentinel
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: faas-api
+    - podSelector:
+        matchLabels:
+          app: redis-sentinel  # gossip 26379
+    ports:
+    - protocol: TCP
+      port:     26379
+  egress:
+  # DNS
+  - to:
+    - namespaceSelector: {}
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port:     53
+    - protocol: TCP
+      port:     53
+  # Pra monitorar redis primary/replicas
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis
+    ports:
+    - protocol: TCP
+      port:     6379
+  # Pra gossip entre sentinels
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis-sentinel
+    ports:
+    - protocol: TCP
+      port:     26379

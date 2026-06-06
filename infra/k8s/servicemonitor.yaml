@@ -1,0 +1,17 @@
+# Pra cluster com kube-prometheus-stack. Se Prometheus for instalado de outra
+# forma (annotations no Pod, manual scrape config), pode pular esse arquivo.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: faas-api
+  namespace: faas
+  labels:
+    app: faas-api
+spec:
+  selector:
+    matchLabels:
+      app: faas-api
+  endpoints:
+  - port:     http
+    path:     /metrics
+    interval: 15s

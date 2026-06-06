@@ -1,0 +1,12 @@
+# Garante que pelo menos N pods fiquem disponíveis durante node drains,
+# upgrades de cluster, etc. Sem PDB, k8s pode tirar todos os pods de uma vez.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: faas-api
+  namespace: faas
+spec:
+  minAvailable: 2     # ou maxUnavailable: 25%
+  selector:
+    matchLabels:
+      app: faas-api

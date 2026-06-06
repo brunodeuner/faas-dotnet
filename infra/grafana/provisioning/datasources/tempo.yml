@@ -1,0 +1,14 @@
+apiVersion: 1
+
+datasources:
+  - uid: tempo
+    name: Tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false
+    jsonData:
+      # Correlação Trace ↔ Logs: trace_id no log → link pro Tempo.
+      # tracesToLogsV2 vai linkar de uma span pros logs do Loki/Console.
+      tracesToMetrics:
+        datasourceUid: prometheus

@@ -1,0 +1,25 @@
+global:
+  scrape_interval:     10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  # API .NET — descobre TODOS os pods via DNS A-records do Docker.
+  # `api:8080` com replicas:3 retorna 3 IPs; sem dns_sd_configs, Prometheus
+  # pegaria só 1 por scrape (round-robin). Com dns_sd, 1 target por IP.
+  # Em k8s isso é feito pelo ServiceMonitor (kube-prometheus) ou
+  # kubernetes_sd_configs.
+  - job_name: faas-api
+    dns_sd_configs:
+      - names:            ['api']
+        type:             A
+        port:             8080
+        refresh_interval: 10s
+    metrics_path: /metrics
+
+  # cAdvisor — métricas REAIS de cgroup. Expõe container_memory_working_set_bytes
+  # que é o que o k8s/OOM killer realmente usa. Diferente do
+  # process_working_set_bytes do .NET (que sobre-reporta).
+  - job_name: cadvisor
+    static_configs:
+      - targets: ['cadvisor:8080']
+    metrics_path: /metrics

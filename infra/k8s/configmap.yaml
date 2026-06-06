@@ -1,0 +1,13 @@
+# Config não-secreta. Mudanças aqui exigem rollout (pods re-leem env no startup).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: faas-config
+  namespace: faas
+data:
+  # Conn string Sentinel — StackExchange.Redis descobre o primary via lista de
+  # sentinels. Pods individuais: redis-sentinel-{0,1,2}.redis-sentinel.faas.svc.cluster.local
+  # `serviceName=mymaster` é o nome lógico do cluster (configurado no sentinel.conf).
+  Redis__ConnectionString: "redis-sentinel-0.redis-sentinel.faas.svc.cluster.local:26379,redis-sentinel-1.redis-sentinel.faas.svc.cluster.local:26379,redis-sentinel-2.redis-sentinel.faas.svc.cluster.local:26379,serviceName=mymaster"
+  # JWT auth e rate limit são feitos no LB (nginx + njs).
+  # Ver infra/nginx/api-lb.conf — verify RS256 + per-IP + per-tenant.

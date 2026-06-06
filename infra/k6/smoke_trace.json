@@ -1,0 +1,6 @@
+{
+  "stateId": "trace-smoke",
+  "code": "state.set(\"from-parent\"); ctx.after({ code: \"const v = await state.read(); state.set((v ?? 'no-parent') + '-then-after');\", scriptName: \"after-trace-smoke\" }); return { ok: true };",
+  "scriptName": "parent-trace-smoke",
+  "scriptTimeoutSeconds": 0.01
+}

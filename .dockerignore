@@ -1,0 +1,7 @@
+**/.git
+**/obj
+**/bin
+**/*.user
+infra
+docker-compose.yml
+.dockerignore

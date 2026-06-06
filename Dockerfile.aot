@@ -1,0 +1,31 @@
+# Build AOT (Native AOT) — opt-in. Compila pra binário nativo: sem JIT em
+# runtime, sem .NET runtime no container. Trade-off documentado no CLAUDE.md:
+# −30% memória, −14% throughput. Build é lento (compilação nativa ~5-10min).
+#
+# Uso: docker build -f Dockerfile.aot -t faas-api:aot .
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+
+# Native AOT precisa de toolchain C: clang + zlib pra linkar o binário.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY CodeNode/CodeNode.csproj CodeNode/
+# EnableAot=true no restore TAMBÉM — senão o ILCompiler package não é
+# restaurado e o publish cai de volta pra JIT silenciosamente.
+RUN dotnet restore CodeNode/CodeNode.csproj -r linux-x64 -p:EnableAot=true
+COPY CodeNode/ CodeNode/
+RUN dotnet publish -c Release -p:EnableAot=true -r linux-x64 \
+    CodeNode/CodeNode.csproj -o /app/publish --no-restore
+
+# runtime-deps: só as deps nativas (libc, libssl), SEM .NET runtime.
+# O binário AOT é self-contained nativo.
+FROM mcr.microsoft.com/dotnet/runtime-deps:10.0
+WORKDIR /app
+COPY --from=build /app/publish .
+USER app
+ENV ASPNETCORE_URLS=http://+:8080
+EXPOSE 8080
+ENTRYPOINT ["./CodeNode"]

@@ -1,0 +1,248 @@
+# Redis HA com Sentinel — 3 nós Redis (1 primary + 2 replicas) + 3 Sentinels.
+#
+# Failover: Sentinels monitoram o primary; com 2 dos 3 votando, promovem uma
+# replica em ~10s. App reconecta via `IConnectionMultiplexer` (StackExchange.Redis)
+# que descobre o primary dinamicamente via lista de sentinels.
+#
+# Persistência: appendonly + appendfsync everysec (até 1s de writes perdidos
+# em crash). RDB snapshots habilitados pra recovery rápido.
+#
+# Topologia:
+#   redis-0 (primary inicial) — eleição rola se cair
+#   redis-1, redis-2 (replicas) — assumem replicaof via init container
+#   redis-sentinel-0/1/2 — quorum de 2/3 pra promover failover
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-config
+  namespace: faas
+data:
+  # Config compartilhada por todos os redis. O init container que decide se o
+  # pod é primary (redis-0) ou replica (redis-1, redis-2) aplica `replicaof`
+  # dinamicamente — não vai no arquivo.
+  redis.conf: |
+    bind 0.0.0.0
+    protected-mode no
+
+    appendonly yes
+    appendfsync everysec
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size   64mb
+
+    save 900 1
+    save 300 10
+    save 60  10000
+
+    maxmemory          512mb
+    maxmemory-policy   allkeys-lru
+
+    rename-command FLUSHDB   ""
+    rename-command FLUSHALL  ""
+    rename-command CONFIG    ""
+    rename-command KEYS      ""
+    rename-command DEBUG     ""
+
+    # `replica-read-only yes` é o default — só primary aceita writes.
+    # Sentinels descobrem replicas via INFO replication.
+
+  sentinel.conf: |
+    port 26379
+    sentinel resolve-hostnames yes
+    sentinel announce-hostnames yes
+    # `mymaster` é o nome lógico do cluster — o app referencia por esse nome.
+    # Inicial: redis-0.redis assumido como primary; após failover Sentinel
+    # rewrites isso no arquivo persistente.
+    sentinel monitor mymaster redis-0.redis.faas.svc.cluster.local 6379 2
+    sentinel down-after-milliseconds mymaster 5000
+    sentinel failover-timeout mymaster 30000
+    sentinel parallel-syncs mymaster 1
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: faas
+  labels: { app: redis }
+spec:
+  # Headless — StatefulSet pods ficam acessíveis como redis-{0,1,2}.redis
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: redis
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-sentinel
+  namespace: faas
+  labels: { app: redis-sentinel }
+spec:
+  # Headless — app conecta na lista de pods (3) e StackExchange.Redis trata.
+  clusterIP: None
+  selector:
+    app: redis-sentinel
+  ports:
+  - name: sentinel
+    port: 26379
+    targetPort: sentinel
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: faas
+  labels: { app: redis }
+spec:
+  serviceName: redis
+  replicas:    3
+  selector:
+    matchLabels: { app: redis }
+  template:
+    metadata:
+      labels: { app: redis }
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot:   true
+        runAsUser:      999
+        runAsGroup:     999
+        fsGroup:        999
+        seccompProfile: { type: RuntimeDefault }
+
+      # Init container: ordinal 0 vira primary, demais viram replicas
+      # apontando pro redis-0.redis.
+      initContainers:
+      - name:  setup
+        image: redis:7-alpine
+        command:
+        - sh
+        - -c
+        - |
+          set -e
+          ORD=${HOSTNAME##*-}
+          cp /config-template/redis.conf /etc/redis/redis.conf
+          if [ "$ORD" != "0" ]; then
+            echo "replicaof redis-0.redis.faas.svc.cluster.local 6379" >> /etc/redis/redis.conf
+          fi
+        env:
+        - name: HOSTNAME
+          valueFrom:
+            fieldRef: { fieldPath: metadata.name }
+        volumeMounts:
+        - { name: config-template, mountPath: /config-template }
+        - { name: config-final,    mountPath: /etc/redis }
+
+      containers:
+      - name:  redis
+        image: redis:7-alpine
+        imagePullPolicy: IfNotPresent
+        command: ["redis-server", "/etc/redis/redis.conf"]
+        ports:
+        - { name: redis, containerPort: 6379 }
+        resources:
+          requests: { cpu: "200m", memory: "256Mi" }
+          limits:   { cpu: "1",    memory: "768Mi" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem:   true
+          capabilities:             { drop: ["ALL"] }
+        volumeMounts:
+        - { name: data,         mountPath: /data }
+        - { name: config-final, mountPath: /etc/redis }
+        livenessProbe:
+          exec: { command: ["redis-cli", "ping"] }
+          periodSeconds: 10
+        readinessProbe:
+          exec: { command: ["redis-cli", "ping"] }
+          periodSeconds: 5
+
+      volumes:
+      - name: config-template
+        configMap: { name: redis-config }
+      - name: config-final
+        emptyDir: {}
+
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ ReadWriteOnce ]
+      # storageClassName: <ajustar pro cluster> — gp3 (EKS), pd-ssd (GKE), etc.
+      resources:
+        requests:
+          storage: 5Gi
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-sentinel
+  namespace: faas
+  labels: { app: redis-sentinel }
+spec:
+  serviceName: redis-sentinel
+  replicas:    3
+  selector:
+    matchLabels: { app: redis-sentinel }
+  template:
+    metadata:
+      labels: { app: redis-sentinel }
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot:   true
+        runAsUser:      999
+        runAsGroup:     999
+        fsGroup:        999
+        seccompProfile: { type: RuntimeDefault }
+
+      # Init copia o template (read-only do ConfigMap) pra um writeable path
+      # porque o Sentinel reescreve o arquivo durante failover.
+      initContainers:
+      - name:  copy-config
+        image: redis:7-alpine
+        command:
+        - sh
+        - -c
+        - cp /config-template/sentinel.conf /etc/sentinel/sentinel.conf
+        volumeMounts:
+        - { name: config-template, mountPath: /config-template }
+        - { name: config-final,    mountPath: /etc/sentinel }
+
+      containers:
+      - name:  sentinel
+        image: redis:7-alpine
+        imagePullPolicy: IfNotPresent
+        command: ["redis-sentinel", "/etc/sentinel/sentinel.conf"]
+        ports:
+        - { name: sentinel, containerPort: 26379 }
+        resources:
+          requests: { cpu: "50m",  memory: "32Mi" }
+          limits:   { cpu: "200m", memory: "128Mi" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          # Sentinel REWRITE no failover precisa write no arquivo de config.
+          readOnlyRootFilesystem:   false
+          capabilities:             { drop: ["ALL"] }
+        volumeMounts:
+        - { name: config-final, mountPath: /etc/sentinel }
+        livenessProbe:
+          tcpSocket: { port: sentinel }
+          periodSeconds: 10
+        readinessProbe:
+          tcpSocket: { port: sentinel }
+          periodSeconds: 5
+
+      volumes:
+      - name: config-template
+        configMap: { name: redis-config }
+      - name: config-final
+        emptyDir: {}

@@ -1,0 +1,27 @@
+## .NET build artifacts
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+## BenchmarkDotNet
+BenchmarkDotNet.Artifacts/
+
+## JWT keys — NUNCA commitar chaves de produção.
+# A dev keypair `*-dev.pem` é commitada propositalmente (não-secreta).
+# Qualquer outra .pem é tratada como secret e ignorada.
+infra/jwt/*.pem
+!infra/jwt/jwt-public-dev.pem
+!infra/jwt/jwt-private-dev.pem
+
+## OS / editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+
+## Claude Code local config
+.claude/
+
+## Material proprietário — NÃO commitar
+examples/galileo-migration/

@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: faas-api
+  namespace: faas
+  labels:
+    app: faas-api
+spec:
+  # Replicas iniciais — HPA escala dinamicamente. minReplicas no HPA deve bater.
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge:       1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: faas-api
+  template:
+    metadata:
+      labels:
+        app: faas-api
+      annotations:
+        # Prometheus scrape (kube-prometheus convention). Alternativa:
+        # ServiceMonitor (ver servicemonitor.yaml).
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8080"
+        prometheus.io/path:   "/metrics"
+    spec:
+      # Espera in-flight requests terminarem. Tem que ser >= timeout máximo
+      # de request (totalTimeoutSeconds=120 → use 130s pra folga).
+      terminationGracePeriodSeconds: 130
+      # securityContext em pod-level pra todos os containers — non-root, sem
+      # privilege escalation, sem capabilities extras. Pod Security Standard
+      # "restricted" friendly.
+      securityContext:
+        runAsNonRoot:        true
+        runAsUser:           1654   # user `app` da imagem oficial dotnet/aspnet:10.0
+        runAsGroup:          1654
+        fsGroup:             1654
+        seccompProfile:      { type: RuntimeDefault }
+      containers:
+      - name:  api
+        # IMAGEM VERSIONADA — substituir TAG por SHA do commit ou semver no deploy.
+        # `:latest` é proibido: impossibilita rollback determinístico.
+        image: ghcr.io/REPLACE_ME/faas-api:REPLACE_ME_VERSION
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem:   true
+          capabilities:             { drop: ["ALL"] }
+        ports:
+        - name: http
+          containerPort: 8080
+        env:
+        - name: ASPNETCORE_URLS
+          value: "http://+:8080"
+        envFrom:
+        - configMapRef:
+            name: faas-config
+        resources:
+          requests:
+            cpu:    "1"
+            memory: "128Mi"
+          limits:
+            cpu:    "1"
+            memory: "128Mi"        # bate com o pool sizing do JsExecutor (32 MB engines + ~75 MB resto)
+        # Live: o processo está respondendo? Pequeno timeout, falha rápido.
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds:       10
+          timeoutSeconds:      2
+          failureThreshold:    3
+        # Ready: o app está pronto pra receber tráfego (Redis OK).
+        # Failure tira o pod do Service — k8s para de mandar requests.
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds:       5
+          timeoutSeconds:      3
+          failureThreshold:    2
+        # Startup probe pra cold start lento (JIT warming).
+        startupProbe:
+          httpGet:
+            path: /health/live
+            port: http
+          initialDelaySeconds: 2
+          periodSeconds:       2
+          failureThreshold:    30   # até 60s pra subir
+        lifecycle:
+          # preStop dorme 5s antes do SIGTERM — dá tempo do k8s
+          # propagar a remoção do endpoint, evitando race com requests in-flight.
+          preStop:
+            exec:
+              command: ["sh", "-c", "sleep 5"]
+        # readOnlyRootFilesystem precisa de tmpfs pra /tmp (.NET/Kestrel pode
+        # escrever temp files; sockets internos, etc).
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: { medium: Memory, sizeLimit: 16Mi }
